@@ -38,9 +38,9 @@ jobs:
           ROOT=Path("_site")
           SAFE=re.compile(r'^[A-Za-z0-9_-]{1,64}$')
           def esc(v):return html.escape(str(v),quote=True)
-          def tags(title,desc,url,image,index=False):
-              out=[f'<meta property="og:{k}" content="{esc(v)}">' for k,v in [('type','website'),('site_name','Moitrayee Mithila'),('title',title),('description',desc),('url',url),('image',image),('image:alt','Approved lookbook cover')]]
-              out += ['<meta name="twitter:card" content="summary_large_image">',f'<link rel="canonical" href="{esc(url)}">']
+          def tags(title,desc,url,image,index=False,alt="Approved lookbook cover"):
+              out=[f'<meta property="og:{k}" content="{esc(v)}">' for k,v in [('type','website'),('site_name','Moitrayee Mithila'),('title',title),('description',desc),('url',url),('image',image),('image:alt',alt)]]
+              out += ['<meta name="twitter:card" content="summary_large_image">',f'<meta name="twitter:image:alt" content="{esc(alt)}">',f'<link rel="canonical" href="{esc(url)}">']
               return '\n'.join(out)
           def reset(site):
               shutil.rmtree(site/'share',ignore_errors=True)
@@ -110,19 +110,53 @@ jobs:
                       brands.append(brand)
               return brands[:3], handles - {a for aliases in BRANDS.values() for a in aliases}
 
+          def garment_credit(caption):
+              # Only explicit garment credits, not bags, jewellery, or incidental mentions.
+              text = re.sub(r'<br\s*/?>', '\n', str(caption or ''), flags=re.I)
+              for line in text.splitlines():
+                  match = re.match(r'^\s*(saree|sharee|sari|শাড়ি|শাড়ি|dress|kurti|kamiz|kameez|কামিজ|outfit)\s*:\s*@([a-z0-9_][a-z0-9_.]{0,29})(?![a-z0-9_.])', line, re.I)
+                  if not match: continue
+                  role, handle = match.group(1).casefold(), match.group(2).lower().rstrip('.')
+                  brands = [brand for brand, aliases in BRANDS.items() if handle in aliases]
+                  if len(brands) != 1: continue
+                  garment = ('Sharee' if role in ('saree','sharee','sari','শাড়ি','শাড়ি') else 'Kamiz' if role in ('kamiz','kameez','কামিজ') else role.title())
+                  return brands[0]+' '+garment
+              return None
+
           def post_metadata(post,cats,name):
               labels = [plain(cats[c]['name']) for c in post['cats'] if c in cats]
-              label = 'Sharee / Saree' if 'S' in post['cats'] else (labels[0] if labels else 'Style')
-              title = label+' | '+plain(name)
+              label = 'Sharee' if 'S' in post['cats'] else (labels[0] if labels else 'Style')
+              credit = garment_credit(post.get('caption',''))
+              title = (credit or label)+' | '+plain(name)
               brands,_ = mentions(post.get('caption',''))
-              if brands:
-                  title += ' | '+', '.join(brands)
               date = plain(post.get('date',''))
-              if re.fullmatch(r'\d{4}-\d{2}-\d{2}',date): title += ' | '+date
-              desc = 'A '+label+' post from '+plain(name)+"'s personal fashion and lifestyle journal."
-              if 'S' in post['cats']: desc += ' Sharee and saree styling (শাড়ি).'
+              desc = (credit or label)+' from '+plain(name)+"'s personal fashion and lifestyle journal."
+              if 'S' in post['cats']: desc += ' Saree styling (শাড়ি).'
               if brands: desc += ' Brands mentioned in the caption: '+', '.join(brands)+'.'
+              if re.fullmatch(r'\d{4}-\d{2}-\d{2}',date): desc += ' Posted '+date+'.'
               return title[:150],desc[:500],label+' photograph from '+plain(name)+"'s journal"
+
+          # Editorial changes only for exact previously approved titles, not for arbitrary images.
+          TITLE_REFINEMENTS = {
+              'Khut Saree and Aarong Bag | Moitrayee Mithila': 'Khut Sharee and Aarong Bag | Moitrayee Mithila',
+              'Khut Saree with Aarong Accessories | Moitrayee Mithila': 'Khut Sharee with Aarong Accessories | Moitrayee Mithila',
+              'Aarong Diwali Outfit | Moitrayee Mithila': 'Aarong Dress for Diwali | Moitrayee Mithila',
+              'Deshal Bengali New Year Outfit | Moitrayee Mithila': 'Deshal Outfit for Boishakh | Moitrayee Mithila',
+              'Leaf-Green Avilash Saree | Moitrayee Mithila': 'Avilash Green Sharee | Moitrayee Mithila',
+              "Sonali's Closet Sharee Look | Moitrayee Mithila": "Sonali's Closet Sharee | Moitrayee Mithila",
+          }
+          def approved_metadata(m):
+              # Preserve reviewed descriptions and visual alt text; never invent material or credits.
+              return TITLE_REFINEMENTS.get(m['title'],m['title']),m['description'],m['alt']
+
+          def image_schema(url,image,title,desc,alt):
+              # This describes a page and its primary image; not a copyright/licensing claim.
+              data={'@context':'https://schema.org','@type':'WebPage','@id':url,'url':url,
+                    'name':title,'description':desc,'primaryImageOfPage':{
+                      '@type':'ImageObject','contentUrl':image,'name':alt,'caption':desc}}
+              # Prevent HTML script termination even with editor-controlled metadata.
+              encoded=json.dumps(data,ensure_ascii=True).replace('<','\\u003c').replace('>','\\u003e').replace('&','\\u0026')
+              return '<script type="application/ld+json">'+encoded+'</script>'
 
           def fetch_manifest(api):
               req=urllib.request.Request(api+'/functions/v1/seo-image?kind=manifest',headers={'Accept':'application/json','Cache-Control':'no-cache'})
@@ -162,9 +196,11 @@ jobs:
                   image=api+'/functions/v1/seo-image?'+urllib.parse.urlencode({'kind':'post','id':pid})
                   cat=next(c for c in post['cats'] if c in cats)
                   route=base+f'#looks/{cat}/{pid}'
-                  title,desc,alt=(esc(m[k]) for k in ('title','description','alt'))
+                  raw_title,raw_desc,raw_alt=approved_metadata(m)
+                  title,desc,alt=map(esc,(raw_title,raw_desc,raw_alt))
+                  schema=image_schema(url,image,raw_title,raw_desc,raw_alt)
                   dest=site/'look'/pid/'index.html'; dest.parent.mkdir(parents=True,exist_ok=True)
-                  dest.write_text(f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="index,follow,max-image-preview:large"><title>{title}</title><meta name="description" content="{desc}">{tags(m["title"],m["description"],url,image)}<link rel="stylesheet" href="{esc(base)}seo-look.css"><link rel="icon" href="{esc(base)}favicon.svg"></head><body><main><p><a href="{esc(base)}">Moitrayee. — Style journal</a></p><article><h1>{title}</h1><figure><img src="{esc(image)}" alt="{alt}" decoding="async"><figcaption>{desc}</figcaption></figure><p><a href="{esc(route)}">View in the journal</a></p><p><a href="{esc(post["url"])}" rel="noopener noreferrer">Original Instagram post</a></p></article></main></body></html>',encoding='utf-8')
+                  dest.write_text(f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="index,follow,max-image-preview:large"><title>{title}</title><meta name="description" content="{desc}">{tags(raw_title,raw_desc,url,image,alt=raw_alt)}{schema}<link rel="stylesheet" href="{esc(base)}seo-look.css"><link rel="icon" href="{esc(base)}favicon.svg"></head><body><main><p><a href="{esc(base)}">Moitrayee. — Style journal</a></p><article><h1>{title}</h1><figure><img src="{esc(image)}" alt="{alt}" decoding="async" fetchpriority="high"><figcaption>{desc}</figcaption></figure><p><a href="{esc(route)}">View in the journal</a></p><p><a href="{esc(post["url"])}" rel="noopener noreferrer">Original Instagram post</a></p></article></main></body></html>',encoding='utf-8')
                   add(url,image)
               if rows:
                   (site/'seo-look.css').write_text('body{font:16px/1.6 system-ui,sans-serif;background:#faf7f1;color:#44342e;margin:0}main{max-width:38rem;margin:auto;padding:1.5rem}h1{font:normal 1.8rem/1.3 Georgia,serif}figure{margin:0}img{display:block;max-width:100%;height:auto;margin:auto}figcaption{padding:1rem 0}a{color:#783246}',encoding='utf-8')
@@ -226,6 +262,8 @@ jobs:
               print('Deployment required:',changed)
           if __name__=='__main__': release()
           PYTHON
+          test -f _site/release-fingerprint.txt
+          grep -Eq '^changed=(true|false)$' "$GITHUB_OUTPUT"
       - name: Upload website artifact
         if: steps.generate.outputs.changed == 'true'
         uses: actions/upload-pages-artifact@v4
