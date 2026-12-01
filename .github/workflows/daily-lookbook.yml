@@ -94,3 +94,156 @@ jobs:
           IG_URL = re.compile(r'https://(?:www\.)?instagram\.com/(?:p|reel)/[A-Za-z0-9_-]+/?\Z')
           NS = 'http://www.sitemaps.org/schemas/sitemap/0.9'
           IMAGE_NS = 'http://www.google.com/schemas/sitemap-image/1.1'
+          ET.register_namespace('', NS)
+          ET.register_namespace('image', IMAGE_NS)
+
+          def plain(value):
+              return ' '.join(unicodedata.normalize('NFC',str(value or '')).split())
+
+          def mentions(caption):
+              caption = unicodedata.normalize('NFC',str(caption or ''))
+              handles = {m.group(1).lower().rstrip('.') for m in HANDLE.finditer(caption)}
+              words = HANDLE.sub(' ',caption).casefold()
+              brands = []
+              for brand, aliases in BRANDS.items():
+                  if any(a in handles or (re.fullmatch(r'[a-z ]+',a) and re.search(r'(?<!\w)'+re.escape(a)+r'(?!\w)',words)) for a in aliases):
+                      brands.append(brand)
+              return brands[:3], handles - {a for aliases in BRANDS.values() for a in aliases}
+
+          def post_metadata(post,cats,name):
+              labels = [plain(cats[c]['name']) for c in post['cats'] if c in cats]
+              label = 'Sharee / Saree' if 'S' in post['cats'] else (labels[0] if labels else 'Style')
+              title = label+' | '+plain(name)
+              brands,_ = mentions(post.get('caption',''))
+              if brands:
+                  title += ' | '+', '.join(brands)
+              date = plain(post.get('date',''))
+              if re.fullmatch(r'\d{4}-\d{2}-\d{2}',date): title += ' | '+date
+              desc = 'A '+label+' post from '+plain(name)+"'s personal fashion and lifestyle journal."
+              if 'S' in post['cats']: desc += ' Sharee and saree styling (শাড়ি).'
+              if brands: desc += ' Brands mentioned in the caption: '+', '.join(brands)+'.'
+              return title[:150],desc[:500],label+' photograph from '+plain(name)+"'s journal"
+
+          def fetch_manifest(api):
+              req=urllib.request.Request(api+'/functions/v1/seo-image?kind=manifest',headers={'Accept':'application/json','Cache-Control':'no-cache'})
+              with urllib.request.urlopen(req,timeout=30) as r:
+                  data=r.read(2_000_001)
+              if len(data)>2_000_000: raise ValueError('Oversized SEO manifest')
+              return json.loads(data)
+
+          def build_indexable_looks(site,base,api,d,manifest):
+              # The independent SEO image permission is authoritative. Never substitute share-image
+              # to bypass a disabled permission. No image bytes, storage paths or signed URLs copied.
+              if not isinstance(manifest,list) or len(manifest)>1000: raise ValueError('Invalid SEO manifest')
+              cats={c['id']:c for c in d['categories'] if SAFE.fullmatch(c['id']) and not c.get('hidden',False)}
+              posts={p['id']:p for p in d['posts'] if SAFE.fullmatch(p['id']) and not p.get('hidden',False) and any(c in cats for c in p['cats']) and IG_URL.fullmatch(p.get('url') or '')}
+              rows=[];seen=set()
+              for m in manifest:
+                  if not isinstance(m,dict): raise ValueError('Invalid manifest row')
+                  pid=m.get('id')
+                  if not isinstance(pid,str) or not SAFE.fullmatch(pid) or pid in seen: raise ValueError('Invalid or duplicate manifest ID')
+                  seen.add(pid)
+                  if pid not in posts: continue
+                  for key,n in [('title',150),('description',500),('alt',300)]:
+                      v=m.get(key)
+                      if not isinstance(v,str) or not v.strip() or len(v)>n: raise ValueError('Invalid manifest '+key)
+                  rows.append((pid,m,posts[pid]))
+              shutil.rmtree(site/'look',ignore_errors=True)
+              root=ET.Element(f'{{{NS}}}urlset')
+              def add(url,image=None):
+                  node=ET.SubElement(root,f'{{{NS}}}url')
+                  ET.SubElement(node,f'{{{NS}}}loc').text=url
+                  if image:
+                      node=ET.SubElement(node,f'{{{IMAGE_NS}}}image')
+                      ET.SubElement(node,f'{{{IMAGE_NS}}}loc').text=image
+              add(base)
+              for pid,m,post in sorted(rows):
+                  url=base+'look/'+pid+'/'
+                  image=api+'/functions/v1/seo-image?'+urllib.parse.urlencode({'kind':'post','id':pid})
+                  cat=next(c for c in post['cats'] if c in cats)
+                  route=base+f'#looks/{cat}/{pid}'
+                  title,desc,alt=(esc(m[k]) for k in ('title','description','alt'))
+                  dest=site/'look'/pid/'index.html'; dest.parent.mkdir(parents=True,exist_ok=True)
+                  dest.write_text(f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="index,follow,max-image-preview:large"><title>{title}</title><meta name="description" content="{desc}">{tags(m["title"],m["description"],url,image)}<link rel="stylesheet" href="{esc(base)}seo-look.css"><link rel="icon" href="{esc(base)}favicon.svg"></head><body><main><p><a href="{esc(base)}">Moitrayee. — Style journal</a></p><article><h1>{title}</h1><figure><img src="{esc(image)}" alt="{alt}" decoding="async"><figcaption>{desc}</figcaption></figure><p><a href="{esc(route)}">View in the journal</a></p><p><a href="{esc(post["url"])}" rel="noopener noreferrer">Original Instagram post</a></p></article></main></body></html>',encoding='utf-8')
+                  add(url,image)
+              if rows:
+                  (site/'seo-look.css').write_text('body{font:16px/1.6 system-ui,sans-serif;background:#faf7f1;color:#44342e;margin:0}main{max-width:38rem;margin:auto;padding:1.5rem}h1{font:normal 1.8rem/1.3 Georgia,serif}figure{margin:0}img{display:block;max-width:100%;height:auto;margin:auto}figcaption{padding:1rem 0}a{color:#783246}',encoding='utf-8')
+              else: (site/'seo-look.css').unlink(missing_ok=True)
+              ET.ElementTree(root).write(site/'sitemap.xml',encoding='utf-8',xml_declaration=True)
+              return len(rows)
+
+          import hashlib, os, sys
+          BASE='https://moitrayeed.github.io/'
+          API='https://dogvostifsdgqbjeihnc.supabase.co'
+          KEY='sb_publishable_yUnzsJ3u9EYvk4T7MdSl2g_ngeGr0Nr'
+          FILES=['.nojekyll', 'admin/admin.css', 'admin/admin.js', 'admin/icon-192.png', 'admin/icon-512.png', 'admin/index.html', 'admin/manifest.webmanifest', 'admin/sw.js', 'app.js', 'config.js', 'favicon.svg', 'index.html', 'public-loader.js', 'robots.txt', 'share-map.js', 'share-redirect.js', 'share.css', 'style.css']
+          def release():
+              # Fresh output only; source allowlist is unchanged.
+              shutil.rmtree(ROOT,ignore_errors=True)
+              for name in FILES:
+                  src=Path(name)
+                  if not src.is_file() or src.is_symlink(): raise RuntimeError('Missing or unsafe hosting file: '+name)
+                  dest=ROOT/name;dest.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(src,dest)
+              request=urllib.request.Request(API+'/functions/v1/public-gateway',data=b'{"action":"snapshot"}',headers={'Origin':BASE.rstrip('/'),'apikey':KEY,'Content-Type':'application/json'})
+              with urllib.request.urlopen(request,timeout=45) as response: payload=json.load(response)
+              if not isinstance(payload,dict) or 'document' not in payload: raise ValueError('Invalid gateway response; keeping existing deployment')
+              d=payload['document']; index=os.environ.get('ENABLE_INDEXING')=='true'
+              if d is None:
+                  reset(ROOT)
+                  print('No approved snapshot: removing sharing pages and disabling indexing')
+              else:
+                  print('Generated',build(ROOT,BASE,API,d,index),'approved share pages')
+                  if index:
+                      try:
+                          count=build_indexable_looks(ROOT,BASE,API,d,fetch_manifest(API))
+                          print('Generated',count,'explicitly approved search pages')
+                      except Exception as exc:
+                          # Never publish partial SEO pages or retain stale permissions if the manifest fails.
+                          shutil.rmtree(ROOT/'look',ignore_errors=True)
+                          (ROOT/'seo-look.css').unlink(missing_ok=True)
+                          (ROOT/'sitemap.xml').write_text('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>'+esc(BASE)+'</loc></url></urlset>')
+                          print('::warning::SEO manifest unavailable or invalid; deployed base website only ('+type(exc).__name__+')')
+                  unknown=set()
+                  for post in d['posts']:
+                      if not post.get('hidden',False):
+                          caption=re.sub(r'<br\s*/?>','\\n',str(post.get('caption','')),flags=re.I)
+                          for line in caption.splitlines():
+                              if re.match(r'^\s*(?:saree|sharee|sari|শাড়ি|শাড়ি|dress|wearing|outfit|kurti|kameez|কামিজ|bag|jewell?ery|earrings?|blouse|shoes|accessories)(?!\w)',line,re.I):
+                                  unknown.update(mentions(line)[1])
+                  print('Unrecognized credit handles:',len(unknown))
+                  if unknown: print('Review candidates (not verified brands): '+', '.join('@'+h for h in sorted(unknown)))
+              h=hashlib.sha256()
+              for f in sorted(ROOT.rglob('*')):
+                  if f.is_file(): h.update(str(f.relative_to(ROOT)).encode()+b'\0'+hashlib.sha256(f.read_bytes()).digest())
+              digest=h.hexdigest();(ROOT/'release-fingerprint.txt').write_text(digest+'\n')
+              changed=True
+              if os.environ.get('GITHUB_EVENT_NAME')=='schedule':
+                  try:
+                      req=urllib.request.Request(BASE+'release-fingerprint.txt?run='+os.environ.get('GITHUB_RUN_ID','0'),headers={'Cache-Control':'no-cache'})
+                      with urllib.request.urlopen(req,timeout=20) as response: changed=response.read(128).decode().strip()!=digest
+                  except Exception: pass
+              with open(os.environ['GITHUB_OUTPUT'],'a') as out: out.write('changed='+str(changed).lower()+'\n')
+              print('Deployment required:',changed)
+          if __name__=='__main__': release()
+          PYTHON
+      - name: Upload website artifact
+        if: steps.generate.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
