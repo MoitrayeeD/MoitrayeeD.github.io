@@ -94,3 +94,45 @@ jobs:
           d=payload['document']
           if d is None:
               reset(ROOT)
+                            print('No approved snapshot: removing sharing pages and disabling indexing')
+          else:
+              print('Generated',build(ROOT,BASE,API,d,os.environ.get('ENABLE_INDEXING')=='true'),'approved share pages')
+          h=hashlib.sha256()
+          for f in sorted(ROOT.rglob('*')):
+              if f.is_file():
+                  h.update(str(f.relative_to(ROOT)).encode()+b'\0'+hashlib.sha256(f.read_bytes()).digest())
+          digest=h.hexdigest()
+          (ROOT/'release-fingerprint.txt').write_text(digest+'\n')
+          changed=True
+          if os.environ.get('GITHUB_EVENT_NAME')=='schedule':
+              try:
+                  req=urllib.request.Request(BASE+'release-fingerprint.txt?run='+os.environ.get('GITHUB_RUN_ID','0'),headers={'Cache-Control':'no-cache'})
+                  with urllib.request.urlopen(req,timeout=20) as response:
+                      changed=response.read(128).decode().strip()!=digest
+              except Exception:
+                  pass
+          with open(os.environ['GITHUB_OUTPUT'],'a') as out:
+              out.write('changed='+str(changed).lower()+'\n')
+          print('Deployment required:',changed)
+          PYTHON
+      - name: Upload website artifact
+        if: steps.generate.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
