@@ -1,3 +1,35 @@
+name: Daily lookbook release
+
+on:
+  schedule:
+    - cron: '0 22 * * *' # 04:00 Bangladesh time (UTC+6)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      changed: ${{ steps.generate.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build from approved content only
+        id: generate
+        env:
+          ENABLE_INDEXING: ${{ vars.JOURNAL_ENABLE_INDEXING }}
+        run: |
+          python3 - <<'PYTHON'
+          """Generate metadata ONLY from live approved gateway. No local draft/seed input.
+          Run after first approval and after each later approval/rollback; on unpublish run --reset.
           """
           from pathlib import Path
           import argparse, json, re, shutil, urllib.request, urllib.parse, html
@@ -62,46 +94,3 @@
           d=payload['document']
           if d is None:
               reset(ROOT)
-              print('No approved snapshot: removing sharing pages and disabling indexing')
-          else:
-              print('Generated',build(ROOT,BASE,API,d,os.environ.get('ENABLE_INDEXING')=='true'),'approved share pages')
-          # Deterministic digest of the complete deployable artifact. No private metadata is included.
-          h=hashlib.sha256()
-          for f in sorted(ROOT.rglob('*')):
-              if f.is_file():
-                  h.update(str(f.relative_to(ROOT)).encode()+b'\0'+hashlib.sha256(f.read_bytes()).digest())
-          digest=h.hexdigest()
-          (ROOT/'release-fingerprint.txt').write_text(digest+'\n')
-          changed=True
-          if os.environ.get('GITHUB_EVENT_NAME')=='schedule':
-              try:
-                  req=urllib.request.Request(BASE+'release-fingerprint.txt?run='+os.environ.get('GITHUB_RUN_ID','0'),headers={'Cache-Control':'no-cache'})
-                  with urllib.request.urlopen(req,timeout=20) as response:
-                      changed=response.read(128).decode().strip()!=digest
-              except Exception:
-                  pass  # Missing or unavailable marker: deploy a fresh artifact.
-          with open(os.environ['GITHUB_OUTPUT'],'a') as out:
-              out.write('changed='+str(changed).lower()+'\n')
-          print('Deployment required:',changed)
-          PYTHON
-      - name: Upload website artifact
-        if: steps.generate.outputs.changed == 'true'
-        uses: actions/upload-pages-artifact@v4
-        with:
-          path: _site
-
-  deploy:
-    needs: build
-    if: needs.build.outputs.changed == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
