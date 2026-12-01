@@ -1,0 +1,107 @@
+          """
+          from pathlib import Path
+          import argparse, json, re, shutil, urllib.request, urllib.parse, html
+          ROOT=Path("_site")
+          SAFE=re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+          def esc(v):return html.escape(str(v),quote=True)
+          def tags(title,desc,url,image,index=False):
+              out=[f'<meta property="og:{k}" content="{esc(v)}">' for k,v in [('type','website'),('site_name','Moitrayee Mithila'),('title',title),('description',desc),('url',url),('image',image),('image:alt','Approved lookbook cover')]]
+              out += ['<meta name="twitter:card" content="summary_large_image">',f'<link rel="canonical" href="{esc(url)}">']
+              return '\n'.join(out)
+          def reset(site):
+              shutil.rmtree(site/'share',ignore_errors=True)
+              for name in ['sitemap.xml']:
+                  (site/name).unlink(missing_ok=True)
+              (site/'share-map.js').write_text('window.JOURNAL_SHARE_MAP={};\n')
+              p=site/'index.html';s=p.read_text();s=re.sub(r'<!-- BEGIN_RELEASE -->.*?<!-- END_RELEASE -->','<!-- RELEASE_METADATA -->',s,flags=re.S);s=s.replace('content="index,follow"','content="noindex,nofollow"');p.write_text(s)
+              (site/'robots.txt').write_text('User-agent: *\nDisallow: /admin/\n')
+          def build(site,base,api,d,index=False):
+              # d comes from the approved gateway in CLI; tests may call with synthetic fixture.
+              if not d or not isinstance(d.get('profile'),dict):raise ValueError('No approved snapshot. Refusing release generation.')
+              base=base.rstrip('/')+'/'; origin=urllib.parse.urlsplit(base); supa=urllib.parse.urlsplit(api)
+              if origin.scheme!='https' or not origin.hostname or origin.query or origin.fragment or origin.username or origin.password:raise ValueError('Use HTTPS Pages URL')
+              if not re.fullmatch(r'https://[a-z0-9-]+\.supabase\.co',api):raise ValueError('Invalid Supabase project URL')
+              cats={c['id']:c for c in d['categories'] if SAFE.fullmatch(c['id'])};posts=[p for p in d['posts'] if SAFE.fullmatch(p['id']) and any(c in cats for c in p['cats']) and p.get('url')]
+              name=d['profile']['name']; mapping={}; specs=[]
+              def img(kind,id=''):return api+'/functions/v1/share-image?'+urllib.parse.urlencode({'kind':kind,'id':id})
+              for id,c in cats.items():specs.append(('category:'+id,'category',id,c['name']+' | '+name,'Explore the '+c['name']+' collection in the personal style journal.',f'#looks/{id}'))
+              specs.append(('category:all','category','all','Explore | '+name,'Discover the fashion and lifestyle collections.','#looks/all'))
+              for p in posts:
+                  cat=next(c for c in p['cats'] if c in cats);specs.append(('post:'+p['id'],'post',p['id'],cats[cat]['name']+' look | '+name,'Discover this look in the personal style journal.',f'#looks/{cat}/{p["id"]}'))
+              reset(site)
+              for key,kind,id,title,desc,route in specs:
+                  rel=f'share/{kind}/{id}/index.html';dest=site/rel;dest.parent.mkdir(parents=True,exist_ok=True);mapping[key]=rel
+                  url=base+rel; image=img('home') if id=='all' and kind=='category' else img(kind,id)
+                  # Metadata intentionally contains no captions or media paths. Page is only a share doorway.
+                  dest.write_text(f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,follow"><meta name="description" content="{esc(desc)}"><title>{esc(title)}</title>{tags(title,desc,url,image)}<link rel="icon" href="{esc(base)}favicon.svg"><link rel="stylesheet" href="{esc(base)}share.css"><script defer src="{esc(base)}share-redirect.js"></script></head><body><h1>{esc(title)}</h1><p>{esc(desc)}</p><a id="openJournal" href="{esc(base+route)}">Open the lookbook</a></body></html>',encoding='utf-8')
+              (site/'share-map.js').write_text('window.JOURNAL_SHARE_MAP='+json.dumps(mapping,ensure_ascii=True)+';\n')
+              p=site/'index.html';s=p.read_text();desc='Explore the personal fashion and lifestyle journal of '+name+'.';s=s.replace('<!-- RELEASE_METADATA -->','<!-- BEGIN_RELEASE -->'+tags(name+' | Fashion & Style Journal',desc,base,img('home'))+'<!-- END_RELEASE -->');
+              if index:s=s.replace('content="noindex,nofollow"','content="index,follow"')
+              p.write_text(s)
+              if index:
+                  (site/'sitemap.xml').write_text('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>'+esc(base)+'</loc></url></urlset>');(site/'robots.txt').write_text('User-agent: *\nDisallow: /admin/\nSitemap: '+base+'sitemap.xml\n')
+              return len(specs)
+
+          import hashlib, os, sys
+          BASE='https://moitrayeed.github.io/'
+          API='https://dogvostifsdgqbjeihnc.supabase.co'
+          KEY='sb_publishable_yUnzsJ3u9EYvk4T7MdSl2g_ngeGr0Nr'
+          FILES=['.nojekyll', 'admin/admin.css', 'admin/admin.js', 'admin/icon-192.png', 'admin/icon-512.png', 'admin/index.html', 'admin/manifest.webmanifest', 'admin/sw.js', 'app.js', 'config.js', 'favicon.svg', 'index.html', 'public-loader.js', 'robots.txt', 'share-map.js', 'share-redirect.js', 'share.css', 'style.css']
+          for name in FILES:
+              src=Path(name)
+              if not src.is_file() or src.is_symlink():
+                  raise RuntimeError('Missing or unsafe hosting file: '+name)
+              dest=ROOT/name
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(src,dest)
+          request=urllib.request.Request(API+'/functions/v1/public-gateway',data=b'{"action":"snapshot"}',headers={'Origin':BASE.rstrip('/'),'apikey':KEY,'Content-Type':'application/json'})
+          with urllib.request.urlopen(request,timeout=45) as response:
+              payload=json.load(response)
+          if not isinstance(payload,dict) or 'document' not in payload:
+              raise ValueError('Invalid gateway response; keeping existing deployment')
+          d=payload['document']
+          if d is None:
+              reset(ROOT)
+              print('No approved snapshot: removing sharing pages and disabling indexing')
+          else:
+              print('Generated',build(ROOT,BASE,API,d,os.environ.get('ENABLE_INDEXING')=='true'),'approved share pages')
+          # Deterministic digest of the complete deployable artifact. No private metadata is included.
+          h=hashlib.sha256()
+          for f in sorted(ROOT.rglob('*')):
+              if f.is_file():
+                  h.update(str(f.relative_to(ROOT)).encode()+b'\0'+hashlib.sha256(f.read_bytes()).digest())
+          digest=h.hexdigest()
+          (ROOT/'release-fingerprint.txt').write_text(digest+'\n')
+          changed=True
+          if os.environ.get('GITHUB_EVENT_NAME')=='schedule':
+              try:
+                  req=urllib.request.Request(BASE+'release-fingerprint.txt?run='+os.environ.get('GITHUB_RUN_ID','0'),headers={'Cache-Control':'no-cache'})
+                  with urllib.request.urlopen(req,timeout=20) as response:
+                      changed=response.read(128).decode().strip()!=digest
+              except Exception:
+                  pass  # Missing or unavailable marker: deploy a fresh artifact.
+          with open(os.environ['GITHUB_OUTPUT'],'a') as out:
+              out.write('changed='+str(changed).lower()+'\n')
+          print('Deployment required:',changed)
+          PYTHON
+      - name: Upload website artifact
+        if: steps.generate.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
