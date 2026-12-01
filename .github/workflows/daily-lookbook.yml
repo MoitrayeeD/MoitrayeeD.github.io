@@ -94,7 +94,7 @@ jobs:
           d=payload['document']
           if d is None:
               reset(ROOT)
-                            print('No approved snapshot: removing sharing pages and disabling indexing')
+              print('No approved snapshot: removing sharing pages and disabling indexing')
           else:
               print('Generated',build(ROOT,BASE,API,d,os.environ.get('ENABLE_INDEXING')=='true'),'approved share pages')
           h=hashlib.sha256()
