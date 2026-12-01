@@ -32,7 +32,9 @@ jobs:
           Run after first approval and after each later approval/rollback; on unpublish run --reset.
           """
           from pathlib import Path
-          import argparse, json, re, shutil, urllib.request, urllib.parse, html
+          import json, re, shutil, urllib.request, urllib.parse, html
+          import xml.etree.ElementTree as ET
+          import unicodedata
           ROOT=Path("_site")
           SAFE=re.compile(r'^[A-Za-z0-9_-]{1,64}$')
           def esc(v):return html.escape(str(v),quote=True)
@@ -42,7 +44,8 @@ jobs:
               return '\n'.join(out)
           def reset(site):
               shutil.rmtree(site/'share',ignore_errors=True)
-              for name in ['sitemap.xml']:
+              shutil.rmtree(site/'look',ignore_errors=True)
+              for name in ['sitemap.xml','seo-look.css']:
                   (site/name).unlink(missing_ok=True)
               (site/'share-map.js').write_text('window.JOURNAL_SHARE_MAP={};\n')
               p=site/'index.html';s=p.read_text();s=re.sub(r'<!-- BEGIN_RELEASE -->.*?<!-- END_RELEASE -->','<!-- RELEASE_METADATA -->',s,flags=re.S);s=s.replace('content="index,follow"','content="noindex,nofollow"');p.write_text(s)
@@ -53,13 +56,13 @@ jobs:
               base=base.rstrip('/')+'/'; origin=urllib.parse.urlsplit(base); supa=urllib.parse.urlsplit(api)
               if origin.scheme!='https' or not origin.hostname or origin.query or origin.fragment or origin.username or origin.password:raise ValueError('Use HTTPS Pages URL')
               if not re.fullmatch(r'https://[a-z0-9-]+\.supabase\.co',api):raise ValueError('Invalid Supabase project URL')
-              cats={c['id']:c for c in d['categories'] if SAFE.fullmatch(c['id'])};posts=[p for p in d['posts'] if SAFE.fullmatch(p['id']) and any(c in cats for c in p['cats']) and p.get('url')]
+              cats={c['id']:c for c in d['categories'] if SAFE.fullmatch(c['id']) and not c.get('hidden',False)};posts=[p for p in d['posts'] if SAFE.fullmatch(p['id']) and not p.get('hidden',False) and any(c in cats for c in p['cats']) and IG_URL.fullmatch(p.get('url') or '')]
               name=d['profile']['name']; mapping={}; specs=[]
               def img(kind,id=''):return api+'/functions/v1/share-image?'+urllib.parse.urlencode({'kind':kind,'id':id})
               for id,c in cats.items():specs.append(('category:'+id,'category',id,c['name']+' | '+name,'Explore the '+c['name']+' collection in the personal style journal.',f'#looks/{id}'))
               specs.append(('category:all','category','all','Explore | '+name,'Discover the fashion and lifestyle collections.','#looks/all'))
               for p in posts:
-                  cat=next(c for c in p['cats'] if c in cats);specs.append(('post:'+p['id'],'post',p['id'],cats[cat]['name']+' look | '+name,'Discover this look in the personal style journal.',f'#looks/{cat}/{p["id"]}'))
+                  cat=next(c for c in p['cats'] if c in cats); title,desc,_=post_metadata(p,cats,name);specs.append(('post:'+p['id'],'post',p['id'],title,desc,f'#looks/{cat}/{p["id"]}'))
               reset(site)
               for key,kind,id,title,desc,route in specs:
                   rel=f'share/{kind}/{id}/index.html';dest=site/rel;dest.parent.mkdir(parents=True,exist_ok=True);mapping[key]=rel
@@ -74,65 +77,20 @@ jobs:
                   (site/'sitemap.xml').write_text('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>'+esc(base)+'</loc></url></urlset>');(site/'robots.txt').write_text('User-agent: *\nDisallow: /admin/\nSitemap: '+base+'sitemap.xml\n')
               return len(specs)
 
-          import hashlib, os, sys
-          BASE='https://moitrayeed.github.io/'
-          API='https://dogvostifsdgqbjeihnc.supabase.co'
-          KEY='sb_publishable_yUnzsJ3u9EYvk4T7MdSl2g_ngeGr0Nr'
-          FILES=['.nojekyll', 'admin/admin.css', 'admin/admin.js', 'admin/icon-192.png', 'admin/icon-512.png', 'admin/index.html', 'admin/manifest.webmanifest', 'admin/sw.js', 'app.js', 'config.js', 'favicon.svg', 'index.html', 'public-loader.js', 'robots.txt', 'share-map.js', 'share-redirect.js', 'share.css', 'style.css']
-          for name in FILES:
-              src=Path(name)
-              if not src.is_file() or src.is_symlink():
-                  raise RuntimeError('Missing or unsafe hosting file: '+name)
-              dest=ROOT/name
-              dest.parent.mkdir(parents=True, exist_ok=True)
-              shutil.copyfile(src,dest)
-          request=urllib.request.Request(API+'/functions/v1/public-gateway',data=b'{"action":"snapshot"}',headers={'Origin':BASE.rstrip('/'),'apikey':KEY,'Content-Type':'application/json'})
-          with urllib.request.urlopen(request,timeout=45) as response:
-              payload=json.load(response)
-          if not isinstance(payload,dict) or 'document' not in payload:
-              raise ValueError('Invalid gateway response; keeping existing deployment')
-          d=payload['document']
-          if d is None:
-              reset(ROOT)
-              print('No approved snapshot: removing sharing pages and disabling indexing')
-          else:
-              print('Generated',build(ROOT,BASE,API,d,os.environ.get('ENABLE_INDEXING')=='true'),'approved share pages')
-          h=hashlib.sha256()
-          for f in sorted(ROOT.rglob('*')):
-              if f.is_file():
-                  h.update(str(f.relative_to(ROOT)).encode()+b'\0'+hashlib.sha256(f.read_bytes()).digest())
-          digest=h.hexdigest()
-          (ROOT/'release-fingerprint.txt').write_text(digest+'\n')
-          changed=True
-          if os.environ.get('GITHUB_EVENT_NAME')=='schedule':
-              try:
-                  req=urllib.request.Request(BASE+'release-fingerprint.txt?run='+os.environ.get('GITHUB_RUN_ID','0'),headers={'Cache-Control':'no-cache'})
-                  with urllib.request.urlopen(req,timeout=20) as response:
-                      changed=response.read(128).decode().strip()!=digest
-              except Exception:
-                  pass
-          with open(os.environ['GITHUB_OUTPUT'],'a') as out:
-              out.write('changed='+str(changed).lower()+'\n')
-          print('Deployment required:',changed)
-          PYTHON
-      - name: Upload website artifact
-        if: steps.generate.outputs.changed == 'true'
-        uses: actions/upload-pages-artifact@v4
-        with:
-          path: _site
-
-  deploy:
-    needs: build
-    if: needs.build.outputs.changed == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+          # Editable, exact caption-credit aliases. No Instagram connection or external lookup.
+          # Add a verified alias here when required. Unknown handles are not treated as brands.
+          BRANDS = {
+              'Khut': ('khut.art', 'khutbangladesh', 'khut'),
+              'Aarong': ('brac.aarong', 'aarong'),
+              'Deshal': ('deshal_bd', 'deshal'),
+              'Avilash': ('avilash.bd', 'avilash'),
+              'Ikri': ('the_ikri', 'ikri'),
+              'Kanakori': ('kanakori2020', 'kanakori'),
+              'Kundoli': ('kundoli.bd', 'kundoli'),
+              'Noboninila': ('noboninila',),
+              "Sonali's Closet": ('sonaliscloset1',),
+          }
+          HANDLE = re.compile(r'(?<![\w@.])@([a-z0-9_][a-z0-9_.]{0,29})(?![a-z0-9_.])', re.I | re.ASCII)
+          IG_URL = re.compile(r'https://(?:www\.)?instagram\.com/(?:p|reel)/[A-Za-z0-9_-]+/?\Z')
+          NS = 'http://www.sitemaps.org/schemas/sitemap/0.9'
+          IMAGE_NS = 'http://www.google.com/schemas/sitemap-image/1.1'
